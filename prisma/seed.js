@@ -2,10 +2,10 @@
 // Запуск: npm run db:seed
 import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
-import { PrismaPg } from '@prisma/adapter-pg';
+import { createPgAdapter } from '../src/config/pgAdapter.js';
 
 const prisma = new PrismaClient({
-  adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }),
+  adapter: createPgAdapter(process.env.DATABASE_URL),
 });
 
 const categories = [

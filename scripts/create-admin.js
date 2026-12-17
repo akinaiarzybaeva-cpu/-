@@ -5,7 +5,7 @@
 import 'dotenv/config';
 import { z } from 'zod';
 import { PrismaClient } from '@prisma/client';
-import { PrismaPg } from '@prisma/adapter-pg';
+import { createPgAdapter } from '../src/config/pgAdapter.js';
 import { email, password, personName, phone } from '../src/validators/common.js';
 import { hashPassword } from '../src/utils/password.js';
 
@@ -28,7 +28,7 @@ if (!parsed.success) {
 const cfg = parsed.data;
 const reset = process.argv.includes('--reset');
 
-const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
+const prisma = new PrismaClient({ adapter: createPgAdapter(process.env.DATABASE_URL) });
 
 try {
   const existing = await prisma.user.findUnique({ where: { email: cfg.ADMIN_EMAIL } });
