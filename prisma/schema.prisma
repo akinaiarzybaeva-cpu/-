@@ -1,0 +1,565 @@
+// Схема базы данных BuildPro (PostgreSQL + Prisma 7)
+// Изменения схемы применяются только через миграции: npm run prisma:migrate
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─────────────────────────── Перечисления ───────────────────────────
+
+enum Role {
+  CUSTOMER // Заказчик
+  MASTER // Мастер
+  MANAGER // Менеджер (создаётся только администратором)
+  ADMIN // Администратор
+}
+
+/// 11 статусов заказа из ТЗ. Переходами управляет менеджер (кроме подтверждений заказчика/ответа мастера).
+enum OrderStatus {
+  NEW // Новая заявка
+  UNDER_REVIEW // На рассмотрении
+  MASTER_SELECTION // Подбор мастера
+  AWAITING_MASTER // Ожидание ответа мастера
+  NEGOTIATION // Согласование условий
+  AWAITING_CUSTOMER // Ожидание подтверждения заказчика
+  AWAITING_START // Ожидание начала работ
+  IN_PROGRESS // В работе
+  AWAITING_REVIEW // Ожидание проверки
+  COMPLETED // Завершено
+  CANCELLED // Отменено
+}
+
+enum AssignmentStatus {
+  PENDING // Предложение отправлено мастеру
+  ACCEPTED // Мастер принял
+  DECLINED // Мастер отклонил
+  WITHDRAWN // Менеджер отозвал предложение
+}
+
+enum VerificationStatus {
+  PENDING // На проверке
+  APPROVED // Подтверждён
+  REJECTED // Отклонён
+}
+
+enum PaymentType {
+  CUSTOMER_PAYMENT // Оплата от заказчика
+  MASTER_PAYOUT // Выплата мастеру
+  COMMISSION // Комиссия платформы
+}
+
+/// Реальный платёжный провайдер не подключён: только учёт операций.
+enum PaymentStatus {
+  UNPAID // Не оплачено
+  CONFIRMED_BY_MANAGER // Оплата подтверждена менеджером
+  CANCELLED // Аннулировано
+}
+
+enum ReviewStatus {
+  PENDING // На модерации
+  PUBLISHED // Опубликован
+  HIDDEN // Скрыт администратором
+}
+
+enum ComplaintStatus {
+  OPEN // Новая
+  IN_REVIEW // На рассмотрении
+  RESOLVED // Решена
+  REJECTED // Отклонена
+}
+
+enum ConversationKind {
+  CUSTOMER_MANAGER // Заказчик ↔ менеджер
+  MANAGER_MASTER // Менеджер ↔ мастер
+}
+
+enum FileKind {
+  AVATAR
+  ORDER_PHOTO
+  PORTFOLIO
+  REVIEW_PHOTO
+  MESSAGE_ATTACHMENT
+  CATEGORY_IMAGE
+}
+
+// ─────────────────────────── Пользователи ───────────────────────────
+
+model User {
+  id           String  @id @default(cuid())
+  email        String  @unique
+  passwordHash String
+  firstName    String
+  lastName     String
+  phone        String
+  role         Role
+  isBlocked    Boolean @default(false)
+  blockReason  String?
+  /// Увеличивается при смене/сбросе пароля — все ранее выданные JWT становятся недействительными
+  tokenVersion Int     @default(0)
+
+  passwordResetTokenHash String?   @unique
+  passwordResetExpiresAt DateTime?
+  lastLoginAt            DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  customerProfile CustomerProfile?
+  masterProfile   MasterProfile?
+  managerProfile  ManagerProfile?
+
+  sentMessages        Message[]            @relation("MessageSender")
+  notifications       Notification[]
+  statusChanges       OrderStatusHistory[]
+  uploadedFiles       File[]
+  adminLogs           AdminLog[]
+  complaints          Complaint[]          @relation("ComplaintAuthor")
+  confirmedPayments   Payment[]            @relation("PaymentConfirmedBy")
+  commissionsSet      Commission[]
+  conversationsAsCust Conversation[]       @relation("ConversationCustomer")
+  conversationsAsMstr Conversation[]       @relation("ConversationMaster")
+  conversationsAsMgr  Conversation[]       @relation("ConversationManager")
+
+  @@index([role])
+  @@map("users")
+}
+
+model CustomerProfile {
+  id      String  @id @default(cuid())
+  userId  String  @unique
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  city    String?
+  address String?
+
+  orders    Order[]
+  reviews   Review[]
+  favorites FavoriteMaster[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("customer_profiles")
+}
+
+model MasterProfile {
+  id     String @id @default(cuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  avatarUrl       String?
+  city            String?
+  experienceYears Int      @default(0)
+  skills          String?
+  about           String?
+  priceFrom       Decimal? @db.Decimal(12, 2)
+  priceUnit       String? // например: «за м²», «за час», «за объект»
+  schedule        String?
+  isAvailable     Boolean  @default(true)
+
+  verificationStatus VerificationStatus @default(PENDING)
+  verificationNote   String?
+  verifiedAt         DateTime?
+
+  // Денормализованные показатели, пересчитываются при отзывах/завершении заказов
+  rating         Decimal @default(0) @db.Decimal(3, 2)
+  reviewsCount   Int     @default(0)
+  completedCount Int     @default(0)
+
+  specializations Category[]        @relation("MasterSpecializations")
+  orders          Order[]
+  assignments     OrderAssignment[]
+  reviews         Review[]
+  portfolio       PortfolioItem[]
+  favoritedBy     FavoriteMaster[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([city])
+  @@index([verificationStatus])
+  @@map("master_profiles")
+}
+
+model ManagerProfile {
+  id          String  @id @default(cuid())
+  userId      String  @unique
+  user        User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  position    String?
+  isActive    Boolean @default(true) // администратор может отключить менеджера
+  createdById String? // администратор, создавший аккаунт
+
+  orders      Order[]
+  assignments OrderAssignment[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("manager_profiles")
+}
+
+model FavoriteMaster {
+  customerId String
+  customer   CustomerProfile @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  masterId   String
+  master     MasterProfile   @relation(fields: [masterId], references: [id], onDelete: Cascade)
+  createdAt  DateTime        @default(now())
+
+  @@id([customerId, masterId])
+  @@map("favorite_masters")
+}
+
+// ─────────────────────────── Каталог ───────────────────────────
+
+model Category {
+  id          String  @id @default(cuid())
+  name        String  @unique
+  slug        String  @unique
+  description String?
+  imageUrl    String?
+  icon        String? // имя иконки Lucide
+  isActive    Boolean @default(true)
+  sortOrder   Int     @default(0)
+
+  services  Service[]
+  orders    Order[]
+  masters   MasterProfile[] @relation("MasterSpecializations")
+  portfolio PortfolioItem[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("categories")
+}
+
+model Service {
+  id          String   @id @default(cuid())
+  categoryId  String
+  category    Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  name        String
+  slug        String   @unique
+  description String?
+  priceFrom   Decimal? @db.Decimal(12, 2)
+  priceUnit   String?
+  isActive    Boolean  @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("services")
+}
+
+// ─────────────────────────── Заказы ───────────────────────────
+
+model Order {
+  id     String @id @default(cuid())
+  number Int    @unique @default(autoincrement()) // номер заказа для людей
+
+  title            String
+  description      String
+  categoryId       String
+  category         Category  @relation(fields: [categoryId], references: [id])
+  address          String
+  city             String
+  budget           Decimal?  @db.Decimal(12, 2)
+  desiredStartDate DateTime?
+  comments         String?
+
+  status OrderStatus @default(NEW)
+
+  customerId String
+  customer   CustomerProfile @relation(fields: [customerId], references: [id])
+  managerId  String?
+  manager    ManagerProfile? @relation(fields: [managerId], references: [id])
+  // Назначается ТОЛЬКО менеджером после принятия предложения мастером
+  masterId   String?
+  master     MasterProfile?  @relation(fields: [masterId], references: [id])
+
+  // Согласованные условия
+  agreedPrice         Decimal?  @db.Decimal(12, 2)
+  agreedStartDate     DateTime?
+  agreedEndDate       DateTime?
+  agreedTerms         String?
+  customerConfirmedAt DateTime?
+
+  // Финансовый снимок на момент согласования
+  commissionRate   Decimal? @db.Decimal(5, 2)
+  commissionAmount Decimal? @db.Decimal(12, 2)
+  masterPayout     Decimal? @db.Decimal(12, 2)
+
+  rejectReason String?
+  startedAt    DateTime?
+  completedAt  DateTime?
+  cancelledAt  DateTime?
+
+  assignments   OrderAssignment[]
+  statusHistory OrderStatusHistory[]
+  payments      Payment[]
+  files         File[]
+  review        Review?
+  conversations Conversation[]
+  complaints    Complaint[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@index([customerId])
+  @@index([managerId])
+  @@index([masterId])
+  @@map("orders")
+}
+
+/// Предложение заказа мастеру от менеджера
+model OrderAssignment {
+  id            String           @id @default(cuid())
+  orderId       String
+  order         Order            @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  masterId      String
+  master        MasterProfile    @relation(fields: [masterId], references: [id])
+  managerId     String
+  manager       ManagerProfile   @relation(fields: [managerId], references: [id])
+  status        AssignmentStatus @default(PENDING)
+  message       String?
+  proposedPrice Decimal?         @db.Decimal(12, 2)
+  declineReason String?
+  respondedAt   DateTime?
+  createdAt     DateTime         @default(now())
+
+  @@index([orderId])
+  @@index([masterId, status])
+  @@map("order_assignments")
+}
+
+model OrderStatusHistory {
+  id          String       @id @default(cuid())
+  orderId     String
+  order       Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  fromStatus  OrderStatus?
+  toStatus    OrderStatus
+  changedById String
+  changedBy   User         @relation(fields: [changedById], references: [id])
+  comment     String?
+  createdAt   DateTime     @default(now())
+
+  @@index([orderId, createdAt])
+  @@map("order_status_history")
+}
+
+// ─────────────────────────── Сообщения и уведомления ───────────────────────────
+
+/// Чат существует только между менеджером и заказчиком или менеджером и мастером.
+/// Прямого чата заказчик ↔ мастер нет по построению.
+model Conversation {
+  id      String           @id @default(cuid())
+  kind    ConversationKind
+  orderId String?
+  order   Order?           @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  managerUserId  String
+  manager        User    @relation("ConversationManager", fields: [managerUserId], references: [id])
+  customerUserId String?
+  customer       User?   @relation("ConversationCustomer", fields: [customerUserId], references: [id])
+  masterUserId   String?
+  master         User?   @relation("ConversationMaster", fields: [masterUserId], references: [id])
+
+  messages      Message[]
+  lastMessageAt DateTime  @default(now())
+  createdAt     DateTime  @default(now())
+
+  @@index([managerUserId])
+  @@index([customerUserId])
+  @@index([masterUserId])
+  @@map("conversations")
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId       String
+  sender         User         @relation("MessageSender", fields: [senderId], references: [id])
+  text           String
+  readAt         DateTime?
+  attachments    File[]
+  createdAt      DateTime     @default(now())
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      String // например: ORDER_CREATED, MASTER_ASSIGNED, NEW_MESSAGE
+  title     String
+  body      String?
+  link      String? // путь во frontend
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId, isRead])
+  @@map("notifications")
+}
+
+// ─────────────────────────── Отзывы и портфолио ───────────────────────────
+
+/// Отзыв возможен только по реальному завершённому заказу (orderId уникален)
+model Review {
+  id         String          @id @default(cuid())
+  orderId    String          @unique
+  order      Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  customerId String
+  customer   CustomerProfile @relation(fields: [customerId], references: [id])
+  masterId   String
+  master     MasterProfile   @relation(fields: [masterId], references: [id])
+  rating     Int // 1–5, проверяется на сервере
+  text       String
+  status     ReviewStatus    @default(PUBLISHED)
+  photos     File[]
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+
+  @@index([masterId, status])
+  @@map("reviews")
+}
+
+model PortfolioItem {
+  id          String        @id @default(cuid())
+  masterId    String
+  master      MasterProfile @relation(fields: [masterId], references: [id], onDelete: Cascade)
+  title       String
+  description String?
+  categoryId  String?
+  category    Category?     @relation(fields: [categoryId], references: [id])
+  photos      File[]
+  createdAt   DateTime      @default(now())
+
+  @@map("portfolio_items")
+}
+
+model File {
+  id           String   @id @default(cuid())
+  url          String
+  publicId     String? // идентификатор в Cloudinary для удаления
+  originalName String?
+  mimeType     String
+  size         Int
+  kind         FileKind
+  uploadedById String
+  uploadedBy   User     @relation(fields: [uploadedById], references: [id])
+
+  orderId         String?
+  order           Order?         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  portfolioItemId String?
+  portfolioItem   PortfolioItem? @relation(fields: [portfolioItemId], references: [id], onDelete: Cascade)
+  reviewId        String?
+  review          Review?        @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  messageId       String?
+  message         Message?       @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@map("files")
+}
+
+// ─────────────────────────── Финансы ───────────────────────────
+
+model Payment {
+  id            String        @id @default(cuid())
+  orderId       String
+  order         Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  type          PaymentType
+  amount        Decimal       @db.Decimal(12, 2)
+  status        PaymentStatus @default(UNPAID)
+  note          String?
+  confirmedById String?
+  confirmedBy   User?         @relation("PaymentConfirmedBy", fields: [confirmedById], references: [id])
+  confirmedAt   DateTime?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  @@index([orderId])
+  @@index([status])
+  @@map("payments")
+}
+
+/// История ставок комиссии. Действующая — последняя по validFrom.
+model Commission {
+  id          String   @id @default(cuid())
+  ratePercent Decimal  @db.Decimal(5, 2)
+  note        String?
+  validFrom   DateTime @default(now())
+  setById     String?
+  setBy       User?    @relation(fields: [setById], references: [id])
+
+  @@index([validFrom])
+  @@map("commissions")
+}
+
+// ─────────────────────────── Администрирование ───────────────────────────
+
+/// Журнал действий администраторов и менеджеров
+model AdminLog {
+  id         String   @id @default(cuid())
+  actorId    String
+  actor      User     @relation(fields: [actorId], references: [id])
+  action     String // например: ORDER_STATUS_CHANGED, MANAGER_CREATED, USER_BLOCKED
+  entityType String
+  entityId   String?
+  details    Json?
+  createdAt  DateTime @default(now())
+
+  @@index([actorId, createdAt])
+  @@index([entityType, entityId])
+  @@map("admin_logs")
+}
+
+model Complaint {
+  id         String          @id @default(cuid())
+  authorId   String
+  author     User            @relation("ComplaintAuthor", fields: [authorId], references: [id])
+  orderId    String?
+  order      Order?          @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  subject    String
+  text       String
+  status     ComplaintStatus @default(OPEN)
+  resolution String?
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+
+  @@index([status])
+  @@map("complaints")
+}
+
+enum ContactRequestStatus {
+  NEW // Новое обращение
+  PROCESSED // Обработано
+}
+
+/// Обращения с формы «Контакты» на главной странице (без регистрации)
+model ContactRequest {
+  id        String               @id @default(cuid())
+  name      String
+  phone     String
+  email     String?
+  message   String
+  status    ContactRequestStatus @default(NEW)
+  ip        String?
+  createdAt DateTime             @default(now())
+
+  @@index([status, createdAt])
+  @@map("contact_requests")
+}
+
+model SiteSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+
+  @@map("site_settings")
+}
